@@ -17,6 +17,14 @@ fi
 echo "Starting a test tmux session..."
 "$PREFIX/bin/tmux" new-session -d -s test
 
+echo "Checking Sixel support..."
+SIXEL="$("$PREFIX/bin/tmux" display-message -p '#{sixel_support}')"
+echo "sixel_support=$SIXEL"
+if [[ "$SIXEL" != "1" ]]; then
+    echo "Error: this tmux was built without Sixel" >&2
+    exit 1
+fi
+
 echo "Listing tmux sessions..."
 "$PREFIX/bin/tmux" ls
 

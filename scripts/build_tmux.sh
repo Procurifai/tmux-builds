@@ -42,6 +42,8 @@ CONFIGURE_FLAGS=(
     LDFLAGS="-L${PREFIX}/lib"
     CPPFLAGS="-I${PREFIX}/include"
     --enable-utf8proc
+    # Sixel images: tmux stores an image a pane writes and redraws it on every repaint.
+    --enable-sixel
     LIBUTF8PROC_CFLAGS="-I${PREFIX}/include"
     LIBUTF8PROC_LIBS="${PREFIX}/lib/libutf8proc.a"
 )
