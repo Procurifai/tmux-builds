@@ -11,9 +11,11 @@ if [[ -z "${MUSL_VERSION:-}" ]]; then
     exit 1
 fi
 
+SCRIPTDIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 mkdir -p "$PREFIX/src"
 cd "$PREFIX/src"
-wget "https://musl.libc.org/releases/musl-${MUSL_VERSION}.tar.gz"
+"${SCRIPTDIR}/fetch_musl.sh"
 tar xzf "musl-${MUSL_VERSION}.tar.gz"
 cd "musl-${MUSL_VERSION}"
 

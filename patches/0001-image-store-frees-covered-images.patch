@@ -1,0 +1,111 @@
+From 69cf41451a562cefafd55a58cce885849495bb4f Mon Sep 17 00:00:00 2001
+From: szalishchuk <szalishchuk@gmail.com>
+Date: Sat, 26 Dec 2026 03:10:45 +0100
+Subject: [PATCH] image_store frees the images an opaque image covers whole,
+ without a redraw
+
+---
+ image-sixel.c | 32 ++++++++++++++++++++++++++++++++
+ image.c       | 21 ++++++++++++++++++++-
+ tmux.h        |  3 +++
+ 3 files changed, 55 insertions(+), 1 deletion(-)
+
+diff --git a/image-sixel.c b/image-sixel.c
+index a004d78..f0cc53d 100644
+--- a/image-sixel.c
++++ b/image-sixel.c
+@@ -394,6 +394,38 @@ sixel_log(struct sixel_image *si)
+ 	}
+ }
+ 
++/*
++ * Whether every pixel of the image is set: nothing drawn under it can show
++ * through.
++ */
++int
++sixel_is_opaque(struct sixel_image *si)
++{
++	struct sixel_line	*sl;
++	u_int			 x, y;
++
++	if (si->x == 0 || si->y == 0)
++		return (0);
++	for (y = 0; y < si->y; y++) {
++		sl = &si->lines[y];
++		if (sl->x < si->x)
++			return (0);
++		for (x = 0; x < si->x; x++) {
++			if (sl->data[x] == 0)
++				return (0);
++		}
++	}
++	return (1);
++}
++
++/* The number of cells the image covers completely, not in part. */
++void
++sixel_size_in_whole_cells(struct sixel_image *si, u_int *x, u_int *y)
++{
++	*x = si->x / si->xpixel;
++	*y = si->y / si->ypixel;
++}
++
+ void
+ sixel_size_in_cells(struct sixel_image *si, u_int *x, u_int *y)
+ {
+diff --git a/image.c b/image.c
+index 5613cf9..29529a8 100644
+--- a/image.c
++++ b/image.c
+@@ -127,7 +127,8 @@ image_fallback(char **ret, u_int sx, u_int sy)
+ struct image*
+ image_store(struct screen *s, struct sixel_image *si)
+ {
+-	struct image	*im;
++	struct image	*im, *old, *old1;
++	u_int		 wx, wy;
+ 
+ 	im = xcalloc(1, sizeof *im);
+ 	im->s = s;
+@@ -137,6 +138,24 @@ image_store(struct screen *s, struct sixel_image *si)
+ 	im->py = s->cy;
+ 	sixel_size_in_cells(si, &im->sx, &im->sy);
+ 
++	/*
++	 * An opaque image hides every image whose cells it covers completely:
++	 * those can never show again, so free them now rather than keep them
++	 * until the cap evicts them and draw them on every redraw. Nothing is
++	 * redrawn: the new image is drawn over them.
++	 */
++	if (sixel_is_opaque(si)) {
++		sixel_size_in_whole_cells(si, &wx, &wy);
++		TAILQ_FOREACH_SAFE(old, &s->images, entry, old1) {
++			if (old->px >= im->px && old->py >= im->py &&
++			    old->px + old->sx <= im->px + wx &&
++			    old->py + old->sy <= im->py + wy) {
++				image_log(old, __func__, "covered");
++				image_free(old);
++			}
++		}
++	}
++
+ 	image_fallback(&im->fallback, im->sx, im->sy);
+ 
+ 	image_log(im, __func__, NULL);
+diff --git a/tmux.h b/tmux.h
+index b577e48..5bf68ed 100644
+--- a/tmux.h
++++ b/tmux.h
+@@ -4274,6 +4274,9 @@ struct sixel_image *sixel_parse(const char *, size_t, u_int, u_int, u_int);
+ void		 sixel_free(struct sixel_image *);
+ void		 sixel_log(struct sixel_image *);
+ void		 sixel_size_in_cells(struct sixel_image *, u_int *, u_int *);
++int		 sixel_is_opaque(struct sixel_image *);
++void		 sixel_size_in_whole_cells(struct sixel_image *, u_int *,
++		     u_int *);
+ struct sixel_image *sixel_scale(struct sixel_image *, u_int, u_int, u_int,
+ 		     u_int, u_int, u_int, int);
+ char		*sixel_print(struct sixel_image *, struct sixel_image *,
+-- 
+2.56.0
+

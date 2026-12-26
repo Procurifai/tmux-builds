@@ -92,6 +92,9 @@ jobs:
       - name: Verify tmux binary
         run: ./scripts/verify_tmux.sh
 
+      - name: Verify this fork's patches
+        run: python3 ./scripts/verify_patches.py "$PREFIX/bin/tmux"
+
       - name: Archive tmux binary
         id: archive
         env:

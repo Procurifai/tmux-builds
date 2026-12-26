@@ -1,0 +1,113 @@
+From 212f79e096ca3f96fa9d919b93931746e5f96217 Mon Sep 17 00:00:00 2001
+From: szalishchuk <szalishchuk@gmail.com>
+Date: Sat, 26 Dec 2026 04:15:53 +0100
+Subject: [PATCH] a user option change redraws its formats, not every client
+ whole; a redraw with no pane content sends no images
+
+---
+ options.c       | 22 ++++++++++++++++++++++
+ screen-redraw.c |  9 +++++++--
+ tmux.h          |  1 +
+ tty.c           | 18 ++++++++++++++++++
+ 4 files changed, 48 insertions(+), 2 deletions(-)
+
+diff --git a/options.c b/options.c
+index fa10d8a..519c1c3 100644
+--- a/options.c
++++ b/options.c
+@@ -1427,8 +1427,30 @@ options_push_changes(const char *name)
+ 			wp->flags |= (PANE_STYLECHANGED|PANE_THEMECHANGED);
+ 	}
+ 	if (*name == '@') {
++		/*
++		 * A user option is only seen through formats: the status line,
++		 * the pane borders and a window style that names it. Redraw
++		 * those, and only the panes whose style it changed, instead of
++		 * every client whole: a whole redraw sends every pane's Sixel
++		 * images again, which the outer terminal shows as a flash. A pane
++		 * no client shows works its style out when it is next drawn.
++		 */
+ 		RB_FOREACH(wp, window_pane_tree, &all_window_panes)
+ 			wp->flags |= PANE_STYLECHANGED;
++		RB_FOREACH(s, sessions, &sessions)
++			status_update_cache(s);
++		TAILQ_FOREACH(loop, &clients, entry) {
++			if (loop->session == NULL || loop->session->curw == NULL)
++				continue;
++			loop->flags |= (CLIENT_REDRAWSTATUS|CLIENT_REDRAWBORDERS);
++			w = loop->session->curw->window;
++			TAILQ_FOREACH(wp, &w->panes, entry) {
++				if (tty_update_window_style(wp))
++					wp->flags |= PANE_REDRAW;
++				wp->flags |= PANE_STYLECHANGED;
++			}
++		}
++		return;
+ 	}
+ 	if (strcmp(name, "pane-colours") == 0) {
+ 		RB_FOREACH(wp, window_pane_tree, &all_window_panes)
+diff --git a/screen-redraw.c b/screen-redraw.c
+index 3fb612a..7a2784f 100644
+--- a/screen-redraw.c
++++ b/screen-redraw.c
+@@ -1816,9 +1816,14 @@ redraw_draw(struct client *c, struct window_pane *wp, int flags)
+ 	tty_reset(tty);
+ 
+ #ifdef ENABLE_SIXEL
+-	if (wp != NULL)
++	/*
++	 * Images are drawn again only over pane content this redraw drew: the
++	 * status line, the borders and a menu never touch a pane's cells, so
++	 * their images still stand in the outer terminal.
++	 */
++	if (wp != NULL && (flags & REDRAW_PANE))
+ 		tty_draw_images(c, wp);
+-	else {
++	else if (wp == NULL && (flags & REDRAW_PANE)) {
+ 		TAILQ_FOREACH(loop, &scene->w->panes, entry)
+ 			tty_draw_images(c, loop);
+ 	}
+diff --git a/tmux.h b/tmux.h
+index 9ba521a..eac47e9 100644
+--- a/tmux.h
++++ b/tmux.h
+@@ -3027,6 +3027,7 @@ void	tty_draw_images(struct client *, struct window_pane *);
+ #endif
+ void	tty_cmd_syncstart(struct tty *, const struct tty_ctx *);
+ void	tty_default_colours(struct grid_cell *, struct window_pane *, u_int *);
++int	tty_update_window_style(struct window_pane *);
+ 
+ /* tty-term.c */
+ extern struct tty_terms tty_terms;
+diff --git a/tty.c b/tty.c
+index cfff512..129c712 100644
+--- a/tty.c
++++ b/tty.c
+@@ -3209,6 +3209,24 @@ tty_style_changed(struct window_pane *wp)
+ 	format_free(ft);
+ }
+ 
++/* Work out a pane's window style now; return 1 if it is not what it was. */
++int
++tty_update_window_style(struct window_pane *wp)
++{
++	struct grid_cell	gc, agc;
++	u_int			dim, adim;
++
++	memcpy(&gc, &wp->cached_gc, sizeof gc);
++	memcpy(&agc, &wp->cached_active_gc, sizeof agc);
++	dim = wp->cached_dim;
++	adim = wp->cached_active_dim;
++
++	tty_style_changed(wp);
++	return (memcmp(&gc, &wp->cached_gc, sizeof gc) != 0 ||
++	    memcmp(&agc, &wp->cached_active_gc, sizeof agc) != 0 ||
++	    dim != wp->cached_dim || adim != wp->cached_active_dim);
++}
++
+ void
+ tty_default_colours(struct grid_cell *gc, struct window_pane *wp, u_int *dim)
+ {
+-- 
+2.56.0
+

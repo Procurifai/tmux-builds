@@ -11,6 +11,8 @@ if [[ -z "${TMUX_VERSION:-}" ]]; then
     exit 1
 fi
 
+PATCHES_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/patches"
+
 mkdir -p "$PREFIX/src"
 cd "$PREFIX/src"
 
@@ -23,6 +25,13 @@ else
     tar xzf "tmux-${TMUX_VERSION}.tar.gz"
     cd "tmux-${TMUX_VERSION}"
 fi
+
+# This fork's patches to tmux (patches/*.patch, in order), applied to the release source.
+for patch_file in "$PATCHES_DIR"/*.patch; do
+    [[ -e "$patch_file" ]] || continue
+    echo "Applying $(basename "$patch_file")"
+    patch -p1 --forward < "$patch_file"
+done
 
 IS_MACOS=false
 if [[ "$(uname)" == "Darwin" ]]; then
