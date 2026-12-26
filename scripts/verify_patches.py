@@ -10,6 +10,9 @@ Usage: verify_patches.py <path to tmux>
    over a part frees nothing. Read from the server's -v log (image_free ... covered).
 3. A user option change (`set -g @x`) and a pane title change (OSC 2) send the client no Sixel image again, and the
    status line that shows the option still follows it. Read from what the client's pty receives.
+4. A redraw leaves an image the terminal still shows where it is: a floating pane opened and closed beside it, and a
+   switch to another session that the image's pane is swapped into at the same cells (the frame's sidepanel), send
+   it no image again; a floating pane closed after it covered the image, and `refresh-client`, do send it again.
 
 Each check runs a private server (-L verify-patches-<pid>, -f /dev/null) and kills it after.
 """
@@ -172,7 +175,79 @@ def check_no_resend() -> None:
         raise SystemExit("FAIL: the status line did not follow the user option")
 
 
+def check_kept() -> None:
+    import select
+    import threading
+
+    conf = os.path.join(tempfile.mkdtemp(), "conf")
+    with open(conf, "w") as f:
+        f.write("set -g status off\nset -as terminal-features 'xterm*:sixel'\n")
+    script = os.path.join(os.path.dirname(conf), "draw.py")
+    with open(script, "w") as f:
+        f.write(
+            "import sys, time\n"
+            f"sys.stdout.write('\\x1b[2;3H' + {sixel(10 * 14, 4 * 34, 1)!r}); sys.stdout.flush()\n"
+            "time.sleep(120)\n"
+        )
+    t = lambda *a: subprocess.run([TMUX, "-L", SOCK, "-f", conf, *a], check=True, timeout=15,
+                                  capture_output=True, text=True).stdout.strip()  # noqa: E731
+    t("new-session", "-d", "-s", "k", "-x", "100", "-y", "30", "sleep 120")
+    image = t("split-window", "-hb", "-l", "20", "-P", "-F", "#{pane_id}", "-t", "k:", f"{sys.executable} {script}")
+    t("new-session", "-d", "-s", "k2", "-x", "100", "-y", "30", "sleep 120")
+    slot = t("split-window", "-hb", "-l", "20", "-P", "-F", "#{pane_id}", "-t", "k2:", "sleep 120")
+    pid, fd = pty.fork()
+    if pid == 0:
+        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 1400, 30 * 34))
+        os.environ["TERM"] = "xterm-256color"
+        os.execv(TMUX, [TMUX, "-L", SOCK, "-f", conf, "attach", "-t", "k"])
+    received = bytearray()
+    lock = threading.Lock()
+
+    def read() -> None:
+        while True:
+            if select.select([fd], [], [], 0.2)[0]:
+                try:
+                    chunk = os.read(fd, 65536)
+                except OSError:
+                    return
+                with lock:
+                    received.extend(chunk)
+
+    def images_after(*steps: tuple[str, ...]) -> int:
+        with lock:
+            received.clear()
+        for step in steps:
+            t(*step)
+            time.sleep(0.6)
+        with lock:
+            return bytes(received).count(b"\x1bP")
+
+    threading.Thread(target=read, daemon=True).start()
+    time.sleep(6.5)  # the first draw, and the whole redraw tmux makes when its terminal queries time out
+    tty = t("list-clients", "-F", "#{client_name}")
+    main = t("list-panes", "-t", "k:", "-F", "#{pane_id}").split()[-1]
+    beside = t("new-pane", "-d", "-P", "-F", "#{pane_id}", "-t", main, "-X", "40", "-Y", "10", "-x", "30", "-y", "8",
+               "sleep 60")
+    beside_sent = images_after(("kill-pane", "-t", beside))
+    switch_sent = images_after(("switch-client", "-c", tty, "-t", "=k2", ";", "swap-pane", "-d", "-s", image, "-t", slot))
+    shown = t("list-panes", "-t", "k2:", "-F", "#{pane_id}").split()[-1]  # the client now shows k2's window
+    over = t("new-pane", "-d", "-P", "-F", "#{pane_id}", "-t", shown, "-X", "4", "-Y", "2", "-x", "6", "-y", "3",
+             "sleep 60")
+    time.sleep(0.6)
+    over_sent = images_after(("kill-pane", "-t", over))
+    refresh_sent = images_after(("refresh-client", "-t", tty))
+    os.kill(pid, 9)
+    tmux("kill-server", check=False)
+    print(f"images sent again: floating pane beside {beside_sent}, switch with the pane swapped in {switch_sent}, "
+          f"floating pane over it closed {over_sent}, refresh-client {refresh_sent}")
+    if beside_sent or switch_sent:
+        raise SystemExit("FAIL: a redraw sent again an image the terminal still shows")
+    if not over_sent or not refresh_sent:
+        raise SystemExit("FAIL: an image drawn over, or a refresh, did not send the image again")
+
+
 check_pixels()
 check_covered()
 check_no_resend()
+check_kept()
 print("patches verified")

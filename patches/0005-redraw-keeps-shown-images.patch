@@ -1,0 +1,601 @@
+From d2a9de5b8e4719180e7eef9e219c441006ff30d4 Mon Sep 17 00:00:00 2001
+From: szalishchuk <szalishchuk@gmail.com>
+Date: Sat, 26 Dec 2026 09:44:01 +0100
+Subject: [PATCH] a redraw leaves the images the terminal still shows where
+ they are
+
+Every whole-window redraw (a switch-client, a floating pane opened or
+closed, swap-pane, select-pane's border change) drew every pane's cells,
+the cells under its Sixel images included, and then sent every image
+again. The terminal shows those cells blank, or a flat fill, until it has
+decoded the images again: a picture beside a pane that changed blinks.
+
+Each tty now keeps the images it shows: added when an image is sent, and
+dropped when anything is drawn over its cells (a line, a cell, a clear,
+a pane command over them), when the terminal's size or cell changes,
+when output is discarded, on start, stop and refresh-client. A redraw
+leaves an opaque image it still shows at the same cells alone: it draws
+neither the image nor the cells under it. Images get an id that changes
+whenever their pixels or place change, so a moved or cropped image is
+sent again.
+---
+ cmd-refresh-client.c |   4 +
+ image.c              |  16 +++
+ screen-redraw.c      |  52 +++++++++
+ tmux.h               |  27 +++++
+ tty-draw.c           |   4 +
+ tty.c                | 265 ++++++++++++++++++++++++++++++++++++++++++-
+ 6 files changed, 367 insertions(+), 1 deletion(-)
+
+diff --git a/cmd-refresh-client.c b/cmd-refresh-client.c
+index 11b43bf..998f841 100644
+--- a/cmd-refresh-client.c
++++ b/cmd-refresh-client.c
+@@ -277,6 +277,10 @@ cmd_refresh_client_exec(struct cmd *self, struct cmdq_item *item)
+ 		server_status_client(tc);
+ 	} else {
+ 		tc->flags |= CLIENT_STATUSFORCE;
++#ifdef ENABLE_SIXEL
++		/* A refresh draws everything again, images included. */
++		tty_images_forget(&tc->tty);
++#endif
+ 		server_redraw_client(tc);
+ 	}
+ 	return (CMD_RETURN_NORMAL);
+diff --git a/image.c b/image.c
+index 29529a8..ab0834e 100644
+--- a/image.c
++++ b/image.c
+@@ -124,6 +124,17 @@ image_fallback(char **ret, u_int sx, u_int sy)
+ 	free(label);
+ }
+ 
++/* A new image id: never one a terminal could still be showing. */
++static u_int
++image_next_id(void)
++{
++	static u_int	next_id;
++
++	if (++next_id == 0)
++		next_id = 1;
++	return (next_id);
++}
++
+ struct image*
+ image_store(struct screen *s, struct sixel_image *si)
+ {
+@@ -137,6 +148,8 @@ image_store(struct screen *s, struct sixel_image *si)
+ 	im->px = s->cx;
+ 	im->py = s->cy;
+ 	sixel_size_in_cells(si, &im->sx, &im->sy);
++	im->id = image_next_id();
++	im->opaque = sixel_is_opaque(si);
+ 
+ 	/*
+ 	 * An opaque image hides every image whose cells it covers completely:
+@@ -218,6 +231,7 @@ image_scroll_up(struct screen *s, u_int lines)
+ 		if (im->py >= lines) {
+ 			image_log(im, __func__, "1, lines=%u", lines);
+ 			im->py -= lines;
++			im->id = image_next_id();
+ 			redraw = 1;
+ 			continue;
+ 		}
+@@ -237,6 +251,8 @@ image_scroll_up(struct screen *s, u_int lines)
+ 
+ 		im->py = 0;
+ 		sixel_size_in_cells(im->data, &im->sx, &im->sy);
++		im->id = image_next_id();
++		im->opaque = sixel_is_opaque(im->data);
+ 
+ 		free(im->fallback);
+ 		image_fallback(&im->fallback, im->sx, im->sy);
+diff --git a/screen-redraw.c b/screen-redraw.c
+index 7a2784f..3158a46 100644
+--- a/screen-redraw.c
++++ b/screen-redraw.c
+@@ -1376,6 +1376,44 @@ redraw_draw_menu_span(struct redraw_draw_ctx *dctx,
+ 	tty_draw_line(tty, s, px, span->data.m.py, n, x, y, NULL);
+ }
+ 
++#ifdef ENABLE_SIXEL
++/*
++ * Draw a pane span except the cells under the pane's images the terminal still
++ * shows (tty_keep_images): drawing them would blank the image until the
++ * terminal decoded it again.
++ */
++static void
++redraw_draw_pane_span_kept(struct redraw_draw_ctx *dctx,
++    struct redraw_span *span, u_int x, u_int y, u_int n)
++{
++	struct window_pane	*wp = span->data.p.wp;
++	struct image		*im;
++	u_int			 start = x, end = x + n, from, to, cut, cut_to;
++
++	while (start < end) {
++		cut = end;
++		cut_to = end;
++		TAILQ_FOREACH(im, &wp->screen->images, entry) {
++			if (!im->kept || y < im->ky || y >= im->ky + im->ksy)
++				continue;
++			if (im->kx + im->ksx <= start || im->kx >= end)
++				continue;
++			from = (im->kx < start) ? start : im->kx;
++			to = im->kx + im->ksx;
++			if (from < cut || (from == cut && to > cut_to)) {
++				cut = from;
++				cut_to = to;
++			}
++		}
++		if (cut > start)
++			redraw_draw_pane_span(dctx, span, start, y, cut - start);
++		if (cut == end)
++			break;
++		start = (cut_to > end) ? end : cut_to;
++	}
++}
++#endif
++
+ /* Draw a span. */
+ static void
+ redraw_draw_span(struct redraw_draw_ctx *dctx, struct redraw_span *span,
+@@ -1403,7 +1441,11 @@ redraw_draw_span(struct redraw_draw_ctx *dctx, struct redraw_span *span,
+ 
+ 		switch (span->data.type) {
+ 		case REDRAW_SPAN_PANE:
++#ifdef ENABLE_SIXEL
++			redraw_draw_pane_span_kept(dctx, span, x, y, n);
++#else
+ 			redraw_draw_pane_span(dctx, span, x, y, n);
++#endif
+ 			break;
+ 		case REDRAW_SPAN_BORDER:
+ 		case REDRAW_SPAN_EMPTY:
+@@ -1772,6 +1814,16 @@ redraw_draw(struct client *c, struct window_pane *wp, int flags)
+ 	tty_sync_start(tty); /* end in server_client_reset_state */
+ 	tty_update_mode(tty, tty->mode & ~CURSOR_MODES, NULL);
+ 
++#ifdef ENABLE_SIXEL
++	/* The images the terminal still shows are left where they are. */
++	if (wp != NULL && (flags & REDRAW_PANE))
++		tty_keep_images(c, wp);
++	else if (wp == NULL && (flags & REDRAW_PANE)) {
++		TAILQ_FOREACH(loop, &scene->w->panes, entry)
++			tty_keep_images(c, loop);
++	}
++#endif
++
+ 	if (wp != NULL)
+ 		redraw_draw_pane_lines(&dctx, wp, flags);
+ 	else
+diff --git a/tmux.h b/tmux.h
+index eac47e9..c09e38d 100644
+--- a/tmux.h
++++ b/tmux.h
+@@ -1038,6 +1038,17 @@ struct image {
+ 	u_int			 sx;
+ 	u_int			 sy;
+ 
++	/* A new id whenever the image's pixels or place change. */
++	u_int			 id;
++	int			 opaque;
++
++	/* Set for one redraw: the client still shows it, skip it. */
++	int			 kept;
++	u_int			 kx;
++	u_int			 ky;
++	u_int			 ksx;
++	u_int			 ksy;
++
+ 	struct images		*list;
+ 	TAILQ_ENTRY (image)	 entry;
+ 
+@@ -1836,6 +1847,19 @@ struct tty {
+ 
+ 	struct tty_term	*term;
+ 
++	/*
++	 * Images this terminal shows now, in terminal cells: what tmux sent
++	 * and has not drawn over since. A redraw leaves them in place.
++	 */
++	struct tty_image_shown {
++		u_int	 id;
++		u_int	 x;
++		u_int	 y;
++		u_int	 sx;
++		u_int	 sy;
++	}		*shown;
++	u_int		 nshown;
++
+ 	u_int		 mouse_last_x;
+ 	u_int		 mouse_last_y;
+ 	u_int		 mouse_last_b;
+@@ -3024,6 +3048,9 @@ void	tty_cmd_rawstring(struct tty *, const struct tty_ctx *);
+ #ifdef ENABLE_SIXEL
+ void	tty_cmd_sixelimage(struct tty *, const struct tty_ctx *);
+ void	tty_draw_images(struct client *, struct window_pane *);
++void	tty_keep_images(struct client *, struct window_pane *);
++void	tty_images_cover(struct tty *, u_int, u_int, u_int, u_int);
++void	tty_images_forget(struct tty *);
+ #endif
+ void	tty_cmd_syncstart(struct tty *, const struct tty_ctx *);
+ void	tty_default_colours(struct grid_cell *, struct window_pane *, u_int *);
+diff --git a/tty-draw.c b/tty-draw.c
+index ee2a719..eb10452 100644
+--- a/tty-draw.c
++++ b/tty-draw.c
+@@ -133,6 +133,10 @@ tty_draw_line(struct tty *tty, struct screen *s, u_int px, u_int py, u_int nx,
+ 	struct tty_style_ctx	 default_style_ctx = { 0 };
+ 	const struct grid_cell	*defaults;
+ 
++#ifdef ENABLE_SIXEL
++	tty_images_cover(tty, atx, aty, nx, 1);
++#endif
++
+ 	if (style_ctx == NULL) {
+ 		default_style_ctx.defaults = &grid_default_cell;
+ 		default_style_ctx.hyperlinks = s->hyperlinks;
+diff --git a/tty.c b/tty.c
+index 129c712..6fe8bde 100644
+--- a/tty.c
++++ b/tty.c
+@@ -166,6 +166,11 @@ tty_resize(struct tty *tty)
+ void
+ tty_set_size(struct tty *tty, u_int sx, u_int sy, u_int xpixel, u_int ypixel)
+ {
++#ifdef ENABLE_SIXEL
++	if (sx != tty->sx || sy != tty->sy || xpixel != tty->xpixel ||
++	    ypixel != tty->ypixel)
++		tty_images_forget(tty);
++#endif
+ 	tty->sx = sx;
+ 	tty->sy = sy;
+ 	tty->xpixel = xpixel;
+@@ -238,6 +243,9 @@ tty_block_maybe(struct tty *tty)
+ 	tty->flags |= TTY_BLOCK;
+ 
+ 	log_debug("%s: can't keep up, %zu discarded", c->name, size);
++#ifdef ENABLE_SIXEL
++	tty_images_forget(tty);
++#endif
+ 
+ 	evbuffer_drain(tty->out, size);
+ 	c->discarded += size;
+@@ -345,6 +353,9 @@ tty_start_tty(struct tty *tty)
+ 
+ 	setblocking(c->fd, 0);
+ 	event_add(&tty->event_in, NULL);
++#ifdef ENABLE_SIXEL
++	tty_images_forget(tty);
++#endif
+ 
+ 	memcpy(&tio, &tty->tio, sizeof tio);
+ 	tio.c_iflag &= ~(IXON|IXOFF|ICRNL|INLCR|IGNCR|IMAXBEL|ISTRIP);
+@@ -462,6 +473,9 @@ tty_stop_tty(struct tty *tty)
+ 	if (!(tty->flags & TTY_STARTED))
+ 		return;
+ 	tty->flags &= ~TTY_STARTED;
++#ifdef ENABLE_SIXEL
++	tty_images_forget(tty);
++#endif
+ 
+ 	evtimer_del(&tty->start_timer);
+ 	evtimer_del(&tty->clipboard_timer);
+@@ -550,6 +564,7 @@ tty_free(struct tty *tty)
+ 	tty_close(tty);
+ 
+ 	free(tty->r.ranges);
++	free(tty->shown);
+ }
+ 
+ void
+@@ -1212,6 +1227,9 @@ tty_clear_line(struct tty *tty, const struct grid_cell *defaults, u_int py,
+ 	/* Nothing to clear. */
+ 	if (nx == 0)
+ 		return;
++#ifdef ENABLE_SIXEL
++	tty_images_cover(tty, px, py, nx, 1);
++#endif
+ 
+ 	/* If genuine BCE is available, can try escape sequences. */
+ 	if (c->overlay_check == NULL && !tty_fake_bce(tty, defaults, bg)) {
+@@ -1356,6 +1374,9 @@ tty_clear_area(struct tty *tty, const struct tty_ctx *ctx, u_int py,
+ 	/* Nothing to clear. */
+ 	if (nx == 0 || ny == 0)
+ 		return;
++#ifdef ENABLE_SIXEL
++	tty_images_cover(tty, px, py, nx, ny);
++#endif
+ 
+ 	/*
+ 	 * If there is an overlay or BCE is not available, cannot clear as a
+@@ -1571,6 +1592,228 @@ tty_set_client_cb(struct tty_ctx *ttyctx, struct client *c)
+ 	return (1);
+ }
+ 
++/* At most this many images are remembered as shown, oldest dropped first. */
++#define TTY_IMAGES_SHOWN_MAX 64
++
++/* Forget every image: the terminal may not show them any more. */
++void
++tty_images_forget(struct tty *tty)
++{
++	if (tty->nshown != 0) {
++		log_debug("%s: %s forgets %u images", __func__,
++		    tty->client->name, tty->nshown);
++	}
++	tty->nshown = 0;
++}
++
++static int
++tty_images_overlap(u_int ax, u_int ay, u_int asx, u_int asy, u_int bx,
++    u_int by, u_int bsx, u_int bsy)
++{
++	return (ax < bx + bsx && bx < ax + asx && ay < by + bsy &&
++	    by < ay + asy);
++}
++
++/* Something is drawn over these cells: the images there are gone. */
++void
++tty_images_cover(struct tty *tty, u_int x, u_int y, u_int nx, u_int ny)
++{
++	struct tty_image_shown	*sh;
++	u_int			 i = 0;
++
++	if (nx == 0 || ny == 0)
++		return;
++	while (i < tty->nshown) {
++		sh = &tty->shown[i];
++		if (!tty_images_overlap(sh->x, sh->y, sh->sx, sh->sy, x, y,
++		    nx, ny)) {
++			i++;
++			continue;
++		}
++		log_debug("%s: %s image %u at %u,%u covered by %ux%u at %u,%u",
++		    __func__, tty->client->name, sh->id, sh->x, sh->y, nx, ny,
++		    x, y);
++		memmove(sh, sh + 1, (tty->nshown - i - 1) * sizeof *sh);
++		tty->nshown--;
++	}
++}
++
++static void
++tty_images_add(struct tty *tty, u_int id, u_int x, u_int y, u_int sx,
++    u_int sy)
++{
++	struct tty_image_shown	*sh;
++	u_int			 i;
++
++	for (i = 0; i < tty->nshown; i++) {
++		if (tty->shown[i].id == id) {
++			memmove(&tty->shown[i], &tty->shown[i + 1],
++			    (tty->nshown - i - 1) * sizeof *tty->shown);
++			tty->nshown--;
++			break;
++		}
++	}
++	if (tty->nshown == TTY_IMAGES_SHOWN_MAX) {
++		memmove(&tty->shown[0], &tty->shown[1],
++		    (tty->nshown - 1) * sizeof *tty->shown);
++		tty->nshown--;
++	}
++	tty->shown = xreallocarray(tty->shown, tty->nshown + 1,
++	    sizeof *tty->shown);
++	sh = &tty->shown[tty->nshown++];
++	sh->id = id;
++	sh->x = x;
++	sh->y = y;
++	sh->sx = sx;
++	sh->sy = sy;
++	log_debug("%s: %s shows image %u at %u,%u (%ux%u)", __func__,
++	    tty->client->name, id, x, y, sx, sy);
++}
++
++static int
++tty_images_find(struct tty *tty, u_int id, u_int x, u_int y, u_int sx,
++    u_int sy)
++{
++	struct tty_image_shown	*sh;
++	u_int			 i;
++
++	for (i = 0; i < tty->nshown; i++) {
++		sh = &tty->shown[i];
++		if (sh->id == id)
++			return (sh->x == x && sh->y == y && sh->sx == sx &&
++			    sh->sy == sy);
++	}
++	return (0);
++}
++
++/* Cover the cells of the pane a command is about to change. */
++static void
++tty_images_touch(struct tty *tty,
++    void (*cmdfn)(struct tty *, const struct tty_ctx *),
++    const struct tty_ctx *ctx)
++{
++	u_int	px = 0, py = 0, nx = ctx->sx, ny = ctx->sy;
++	u_int	i, j, x, y, rx, ry;
++
++	if (tty->nshown == 0)
++		return;
++	if (cmdfn == tty_cmd_sixelimage ||
++	    cmdfn == tty_cmd_setselection ||
++	    cmdfn == tty_cmd_syncstart)
++		return;
++	if (cmdfn == tty_cmd_cell) {
++		px = ctx->ocx;
++		py = ctx->ocy;
++		nx = ctx->cell->data.width == 0 ? 1 : ctx->cell->data.width;
++		ny = 1;
++	} else if (cmdfn == tty_cmd_cells) {
++		px = ctx->ocx;
++		py = ctx->ocy;
++		nx = ctx->data.size;
++		ny = 1;
++	} else if (cmdfn == tty_cmd_clearcharacter ||
++	    cmdfn == tty_cmd_redrawline) {
++		px = ctx->ocx;
++		py = ctx->ocy;
++		nx = ctx->n;
++		ny = 1;
++	} else if (cmdfn == tty_cmd_insertcharacter ||
++	    cmdfn == tty_cmd_deletecharacter ||
++	    cmdfn == tty_cmd_clearendofline) {
++		px = ctx->ocx;
++		py = ctx->ocy;
++		nx = ctx->sx > px ? ctx->sx - px : 0;
++		ny = 1;
++	} else if (cmdfn == tty_cmd_clearline) {
++		py = ctx->ocy;
++		ny = 1;
++	} else if (cmdfn == tty_cmd_clearstartofline) {
++		py = ctx->ocy;
++		nx = ctx->ocx + 1;
++		ny = 1;
++	}
++	if (px >= ctx->sx || py >= ctx->sy)
++		return;
++	if (nx > ctx->sx - px)
++		nx = ctx->sx - px;
++	if (ny > ctx->sy - py)
++		ny = ctx->sy - py;
++	if (nx == 0 || ny == 0)
++		return;
++	if (tty_clamp_area(tty, ctx, px, py, nx, ny, &i, &j, &x, &y, &rx, &ry))
++		tty_images_cover(tty, x, y, rx, ry);
++}
++
++/*
++ * Before a redraw draws a pane, mark each of its images the terminal still
++ * shows at the same cells: the redraw draws neither it nor the cells under it,
++ * so the terminal never shows those cells blank while it decodes the image
++ * again. An image that may show through (not opaque), or that an image drawn
++ * again before it overlaps, is drawn again.
++ */
++void
++tty_keep_images(struct client *c, struct window_pane *wp)
++{
++	struct tty	*tty = &c->tty;
++	struct image	*im;
++	struct tty_ctx	 ttyctx;
++	struct {
++		u_int	x, y, sx, sy;
++	}		 sent[TTY_IMAGES_SHOWN_MAX];
++	u_int		 nsent = 0, k, sx, sy, i, j, x, y, rx, ry;
++	int		 overflow = 0, overlaps;
++
++	TAILQ_FOREACH(im, &wp->screen->images, entry) {
++		im->kept = 0;
++		if (tty->nshown == 0)
++			continue;
++
++		memset(&ttyctx, 0, sizeof ttyctx);
++		ttyctx.ocx = im->px;
++		ttyctx.ocy = im->py;
++		ttyctx.orlower = wp->screen->rlower;
++		ttyctx.orupper = wp->screen->rupper;
++		ttyctx.xoff = ttyctx.rxoff = wp->xoff;
++		ttyctx.sx = wp->sx;
++		ttyctx.sy = wp->sy;
++		ttyctx.image = im;
++		ttyctx.arg = wp;
++		ttyctx.set_client_cb = tty_set_client_cb;
++		ttyctx.flags |= TTY_CTX_INVISIBLE_PANES;
++		if (tty_set_client_cb(&ttyctx, c) != 1)
++			continue;
++
++		sixel_size_in_cells(im->data, &sx, &sy);
++		if (!tty_clamp_area(tty, &ttyctx, im->px, im->py, sx, sy, &i, &j,
++		    &x, &y, &rx, &ry))
++			continue;
++
++		overlaps = overflow;
++		for (k = 0; k < nsent && !overlaps; k++) {
++			overlaps = tty_images_overlap(sent[k].x, sent[k].y,
++			    sent[k].sx, sent[k].sy, x, y, rx, ry);
++		}
++		if (im->opaque && !overlaps &&
++		    tty_images_find(tty, im->id, x, y, rx, ry)) {
++			im->kept = 1;
++			im->kx = x;
++			im->ky = y;
++			im->ksx = rx;
++			im->ksy = ry;
++			continue;
++		}
++		if (nsent == TTY_IMAGES_SHOWN_MAX)
++			overflow = 1;
++		else {
++			sent[nsent].x = x;
++			sent[nsent].y = y;
++			sent[nsent].sx = rx;
++			sent[nsent].sy = ry;
++			nsent++;
++		}
++	}
++}
++
+ void
+ tty_draw_images(struct client *c, struct window_pane *wp)
+ {
+@@ -1578,6 +1821,12 @@ tty_draw_images(struct client *c, struct window_pane *wp)
+ 	struct tty_ctx	 ttyctx;
+ 
+ 	TAILQ_FOREACH(im, &wp->screen->images, entry) {
++		if (im->kept) {
++			im->kept = 0;
++			log_debug("%s: %%%u image %u kept at %u,%u", __func__,
++			    wp->id, im->id, im->kx, im->ky);
++			continue;
++		}
+ 		memset(&ttyctx, 0, sizeof ttyctx);
+ 
+ 		/* Set the client independent properties. */
+@@ -1668,6 +1917,9 @@ tty_write(void (*cmdfn)(struct tty *, const struct tty_ctx *),
+ 				break;
+ 			if (state == 0)
+ 				continue;
++#ifdef ENABLE_SIXEL
++			tty_images_touch(&c->tty, cmdfn, ctx);
++#endif
+ 			cmdfn(&c->tty, ctx);
+ 		}
+ 	}
+@@ -1681,8 +1933,10 @@ tty_write_one(void (*cmdfn)(struct tty *, const struct tty_ctx *),
+ {
+ 	if (ctx->set_client_cb == NULL)
+ 		return;
+-	if ((ctx->set_client_cb(ctx, c)) == 1)
++	if ((ctx->set_client_cb(ctx, c)) == 1) {
++		tty_images_touch(&c->tty, cmdfn, ctx);
+ 		cmdfn(&c->tty, ctx);
++	}
+ }
+ #endif
+ 
+@@ -2232,6 +2486,10 @@ tty_cmd_sixelimage(struct tty *tty, const struct tty_ctx *ctx)
+ 		tty_add(tty, data, size);
+ 		tty_invalidate(tty);
+ 		free(data);
++		if (fallback == 0 && (~tty->flags & TTY_BLOCK))
++			tty_images_add(tty, im->id, x, y, rx, ry);
++		else
++			tty_images_cover(tty, x, y, rx, ry);
+ 	}
+ 
+ 	if (fallback == 0)
+@@ -2280,6 +2538,11 @@ tty_cell(struct tty *tty, const struct grid_cell *gc,
+ 	/* Check if character is covered by overlay or floating pane. */
+ 	if (!tty_check_overlay(tty, tty->cx, tty->cy))
+ 		return;
++#ifdef ENABLE_SIXEL
++	if (tty->cx != UINT_MAX && tty->cy != UINT_MAX)
++		tty_images_cover(tty, tty->cx, tty->cy,
++		    gc->data.width == 0 ? 1 : gc->data.width, 1);
++#endif
+ 
+ 	/* Check the output codeset and apply attributes. */
+ 	gcp = tty_check_codeset(tty, gc);
+-- 
+2.56.0
+
