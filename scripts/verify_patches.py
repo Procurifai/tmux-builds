@@ -8,6 +8,8 @@ Usage: verify_patches.py <path to tmux>
    #{window_cell_height} is the client's cell.
 2. An opaque Sixel image frees, with no redraw, every image of the pane whose cells it covers whole; a smaller image
    over a part frees nothing. Read from the server's -v log (image_free ... covered).
+3. A user option change (`set -g @x`) and a pane title change (OSC 2) send the client no Sixel image again, and the
+   status line that shows the option still follows it. Read from what the client's pty receives.
 
 Each check runs a private server (-L verify-patches-<pid>, -f /dev/null) and kills it after.
 """
@@ -107,6 +109,70 @@ def check_covered() -> None:
         raise SystemExit("FAIL: covered images were not freed as expected")
 
 
+def check_no_resend() -> None:
+    import select
+    import threading
+
+    conf = os.path.join(tempfile.mkdtemp(), "conf")
+    with open(conf, "w") as f:
+        f.write("set -g status-right 'ST[#{@probe}]'\nset -as terminal-features 'xterm*:sixel'\n")
+    script = os.path.join(os.path.dirname(conf), "draw.py")
+    with open(script, "w") as f:
+        f.write(
+            "import sys, time\n"
+            f"sys.stdout.write('\\x1b[2;3H' + {sixel(10 * 14, 4 * 34, 1)!r}); sys.stdout.flush()\n"
+            "time.sleep(7)\n"
+            "for i in range(5):\n"
+            "    sys.stdout.write(f'\\x1b]2;title {i}\\x07'); sys.stdout.flush(); time.sleep(0.3)\n"
+            "time.sleep(60)\n"
+        )
+    subprocess.run(
+        [TMUX, "-L", SOCK, "-f", conf, "new-session", "-d", "-s", "r", "-x", "100", "-y", "30",
+         f"{sys.executable} {script}"],
+        check=True, timeout=15,
+    )  # fmt: skip
+    pid, fd = pty.fork()
+    if pid == 0:
+        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 31, 100, 1400, 31 * 34))
+        os.environ["TERM"] = "xterm-256color"
+        os.execv(TMUX, [TMUX, "-L", SOCK, "-f", conf, "attach", "-t", "r"])
+    received = bytearray()
+    lock = threading.Lock()
+
+    def read() -> None:
+        while True:
+            if select.select([fd], [], [], 0.2)[0]:
+                try:
+                    chunk = os.read(fd, 65536)
+                except OSError:
+                    return
+                with lock:
+                    received.extend(chunk)
+
+    threading.Thread(target=read, daemon=True).start()
+    time.sleep(6.5)  # the first draw, and the whole redraw tmux makes when its terminal queries time out
+    with lock:
+        received.clear()
+    time.sleep(2.5)  # five title changes
+    with lock:
+        titles = bytes(received)
+        received.clear()
+    for i in range(5):
+        subprocess.run([TMUX, "-L", SOCK, "-f", conf, "set", "-g", "@probe", f"v{i}"], check=True, timeout=15)
+        time.sleep(0.3)
+    time.sleep(0.5)
+    with lock:
+        options = bytes(received)
+    os.kill(pid, 9)
+    tmux("kill-server", check=False)
+    print(f"images sent again: on 5 title changes {titles.count(b'\x1bP')}, on 5 option changes {options.count(b'\x1bP')}")
+    if titles.count(b"\x1bP") or options.count(b"\x1bP"):
+        raise SystemExit("FAIL: a title or user option change sent the Sixel image again")
+    if b"ST[v4]" not in options:
+        raise SystemExit("FAIL: the status line did not follow the user option")
+
+
 check_pixels()
 check_covered()
+check_no_resend()
 print("patches verified")
