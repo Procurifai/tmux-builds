@@ -14,7 +14,7 @@ wget -q "https://raw.githubusercontent.com/libevent/libevent/release-${LIBEVENT_
 
 # musl
 echo "Collecting musl license..."
-wget -q "https://musl.libc.org/releases/musl-${MUSL_VERSION}.tar.gz"
+"${SCRIPTDIR}/fetch_musl.sh"
 tar xzf "musl-${MUSL_VERSION}.tar.gz"
 cp "musl-${MUSL_VERSION}/COPYRIGHT" "$PREFIX/licenses/COPYRIGHT.musl"
 rm -rf "musl-${MUSL_VERSION}" "musl-${MUSL_VERSION}.tar.gz"
