@@ -1,0 +1,45 @@
+diff --git a/resize.c b/resize.c
+index 6756252..f1873a0 100644
+--- a/resize.c
++++ b/resize.c
+@@ -381,6 +381,15 @@ recalculate_size(struct window *w, int now)
+ 	changed = clients_calculate_size(type, current, NULL, NULL, w,
+ 	    recalculate_size_skip_client, &sx, &sy, &xpixel, &ypixel);
+ 
++	/*
++	 * The cell size in pixels follows the clients even when the size in
++	 * cells does not change (a font size change that keeps the window's
++	 * columns and rows): Sixel images are sized in cells from it.
++	 */
++	if (changed && xpixel != 0 && ypixel != 0 &&
++	    (xpixel != w->xpixel || ypixel != w->ypixel))
++		window_set_pixels(w, xpixel, ypixel);
++
+ 	/*
+ 	 * Make sure the size has actually changed. If the window has already
+ 	 * got a resize scheduled, then use the new size; otherwise the old.
+diff --git a/window.c b/window.c
+index 775afcb..9d2ce5a 100644
+--- a/window.c
++++ b/window.c
+@@ -593,6 +593,20 @@ window_resize(struct window *w, u_int sx, u_int sy, int xpixel, int ypixel)
+ 	redraw_invalidate_scene(w);
+ }
+ 
++/* Set a window's cell size in pixels and tell its panes. */
++void
++window_set_pixels(struct window *w, u_int xpixel, u_int ypixel)
++{
++	struct window_pane	*wp;
++
++	log_debug("%s: @%u pixels %ux%u -> %ux%u", __func__, w->id, w->xpixel,
++	    w->ypixel, xpixel, ypixel);
++	w->xpixel = xpixel;
++	w->ypixel = ypixel;
++	TAILQ_FOREACH(wp, &w->panes, entry)
++		window_pane_send_resize(wp, wp->sx, wp->sy);
++}
++
+ void
+ window_pane_send_resize(struct window_pane *wp, u_int sx, u_int sy)
+ {
