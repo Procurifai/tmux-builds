@@ -84,8 +84,12 @@ def check_covered() -> None:
     small = sixel(2 * 14, 1 * 34, 2)
     with open(script, "w") as f:
         f.write(
-            "import sys, time\n"
+            "import os, sys, time\n"
             f"big, small = {big!r}, {small!r}\n"
+            # Draw only once the client is attached: an image stored before it has no client pixel cell
+            # yet, so it covers another number of cells and the covered count races the attach.
+            "while not os.path.exists('go'):\n"
+            "    time.sleep(0.05)\n"
             "for image in (big, small, big):\n"
             "    sys.stdout.write('\\x1b[2;3H' + image); sys.stdout.flush(); time.sleep(0.5)\n"
             "time.sleep(30)\n"
@@ -97,6 +101,8 @@ def check_covered() -> None:
         cwd=log_dir, env=env, check=True, timeout=15,
     )  # fmt: skip
     pid = attach(100, 31, 14, 34)
+    time.sleep(1)
+    open(os.path.join(log_dir, "go"), "w").close()
     time.sleep(3)
     os.kill(pid, 9)
     tmux("kill-server", check=False)
