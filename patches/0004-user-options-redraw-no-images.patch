@@ -1,43 +1,46 @@
-From fd2639a8cfb869041e41794884b836cad780dce0 Mon Sep 17 00:00:00 2001
+From 212f79e096ca3f96fa9d919b93931746e5f96217 Mon Sep 17 00:00:00 2001
 From: szalishchuk <szalishchuk@gmail.com>
 Date: Sat, 26 Dec 2026 04:15:53 +0100
 Subject: [PATCH] a user option change redraws its formats, not every client
  whole; a redraw with no pane content sends no images
 
 ---
- options.c       | 20 +++++++++++++++++++-
+ options.c       | 22 ++++++++++++++++++++++
  screen-redraw.c |  9 +++++++--
  tmux.h          |  1 +
  tty.c           | 18 ++++++++++++++++++
- 4 files changed, 45 insertions(+), 3 deletions(-)
+ 4 files changed, 48 insertions(+), 2 deletions(-)
 
 diff --git a/options.c b/options.c
-index fa10d8a..096d605 100644
+index fa10d8a..519c1c3 100644
 --- a/options.c
 +++ b/options.c
-@@ -1427,8 +1427,26 @@ options_push_changes(const char *name)
+@@ -1427,8 +1427,30 @@ options_push_changes(const char *name)
  			wp->flags |= (PANE_STYLECHANGED|PANE_THEMECHANGED);
  	}
  	if (*name == '@') {
--		RB_FOREACH(wp, window_pane_tree, &all_window_panes)
 +		/*
 +		 * A user option is only seen through formats: the status line,
 +		 * the pane borders and a window style that names it. Redraw
 +		 * those, and only the panes whose style it changed, instead of
 +		 * every client whole: a whole redraw sends every pane's Sixel
-+		 * images again, which the outer terminal shows as a flash.
++		 * images again, which the outer terminal shows as a flash. A pane
++		 * no client shows works its style out when it is next drawn.
 +		 */
-+		RB_FOREACH(wp, window_pane_tree, &all_window_panes) {
-+			if (tty_update_window_style(wp))
-+				wp->flags |= PANE_REDRAW;
+ 		RB_FOREACH(wp, window_pane_tree, &all_window_panes)
  			wp->flags |= PANE_STYLECHANGED;
-+		}
 +		RB_FOREACH(s, sessions, &sessions)
 +			status_update_cache(s);
 +		TAILQ_FOREACH(loop, &clients, entry) {
-+			if (loop->session != NULL)
-+				loop->flags |= (CLIENT_REDRAWSTATUS|
-+				    CLIENT_REDRAWBORDERS);
++			if (loop->session == NULL || loop->session->curw == NULL)
++				continue;
++			loop->flags |= (CLIENT_REDRAWSTATUS|CLIENT_REDRAWBORDERS);
++			w = loop->session->curw->window;
++			TAILQ_FOREACH(wp, &w->panes, entry) {
++				if (tty_update_window_style(wp))
++					wp->flags |= PANE_REDRAW;
++				wp->flags |= PANE_STYLECHANGED;
++			}
 +		}
 +		return;
  	}
