@@ -1,3 +1,15 @@
+From 69cf41451a562cefafd55a58cce885849495bb4f Mon Sep 17 00:00:00 2001
+From: szalishchuk <szalishchuk@gmail.com>
+Date: Sat, 26 Dec 2026 03:10:45 +0100
+Subject: [PATCH] image_store frees the images an opaque image covers whole,
+ without a redraw
+
+---
+ image-sixel.c | 32 ++++++++++++++++++++++++++++++++
+ image.c       | 21 ++++++++++++++++++++-
+ tmux.h        |  3 +++
+ 3 files changed, 55 insertions(+), 1 deletion(-)
+
 diff --git a/image-sixel.c b/image-sixel.c
 index a004d78..f0cc53d 100644
 --- a/image-sixel.c
@@ -81,18 +93,10 @@ index 5613cf9..29529a8 100644
  
  	image_log(im, __func__, NULL);
 diff --git a/tmux.h b/tmux.h
-index b577e48..1b473de 100644
+index b577e48..5bf68ed 100644
 --- a/tmux.h
 +++ b/tmux.h
-@@ -3762,6 +3762,7 @@ struct window_pane *window_add_pane(struct window *, struct window_pane *,
- 		     u_int, int);
- void		 window_resize(struct window *, u_int, u_int, int, int);
- void		 window_pane_send_resize(struct window_pane *, u_int, u_int);
-+void		 window_set_pixels(struct window *, u_int, u_int);
- int		 window_zoom(struct window_pane *);
- int		 window_unzoom(struct window *, int);
- int		 window_active_pane_is_over_zoom(struct window *);
-@@ -4274,6 +4275,9 @@ struct sixel_image *sixel_parse(const char *, size_t, u_int, u_int, u_int);
+@@ -4274,6 +4274,9 @@ struct sixel_image *sixel_parse(const char *, size_t, u_int, u_int, u_int);
  void		 sixel_free(struct sixel_image *);
  void		 sixel_log(struct sixel_image *);
  void		 sixel_size_in_cells(struct sixel_image *, u_int *, u_int *);
@@ -102,3 +106,6 @@ index b577e48..1b473de 100644
  struct sixel_image *sixel_scale(struct sixel_image *, u_int, u_int, u_int,
  		     u_int, u_int, u_int, int);
  char		*sixel_print(struct sixel_image *, struct sixel_image *,
+-- 
+2.56.0
+

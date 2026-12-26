@@ -1,0 +1,124 @@
+From 0fb445304b40d23299e8e987902b7344f52a6787 Mon Sep 17 00:00:00 2001
+From: szalishchuk <szalishchuk@gmail.com>
+Date: Sat, 26 Dec 2026 03:10:45 +0100
+Subject: [PATCH] a redraw deferred while output drains redraws the panes that
+ asked, not the whole window
+
+---
+ server-client.c | 48 +++++++++++++++++++++++++++++++++++++++++++-----
+ tmux.h          |  4 ++++
+ 2 files changed, 47 insertions(+), 5 deletions(-)
+
+diff --git a/server-client.c b/server-client.c
+index e7468d2..0fb5a8e 100644
+--- a/server-client.c
++++ b/server-client.c
+@@ -521,6 +521,7 @@ server_client_lost(struct client *c)
+ 		tty_free(&c->tty);
+ 	free(c->ttyname);
+ 	free(c->clipboard_panes);
++	free(c->deferred_panes);
+ 
+ 	free(c->term_name);
+ 	free(c->term_type);
+@@ -2519,6 +2520,34 @@ server_client_check_modes(struct client *c)
+ 	}
+ }
+ 
++/* Remember a pane whose redraw this client deferred. */
++static void
++server_client_defer_pane(struct client *c, u_int id)
++{
++	u_int	i;
++
++	for (i = 0; i < c->ndeferred_panes; i++) {
++		if (c->deferred_panes[i] == id)
++			return;
++	}
++	c->deferred_panes = xreallocarray(c->deferred_panes,
++	    c->ndeferred_panes + 1, sizeof *c->deferred_panes);
++	c->deferred_panes[c->ndeferred_panes++] = id;
++}
++
++/* Whether this client deferred a redraw of a pane. */
++static int
++server_client_pane_deferred(struct client *c, u_int id)
++{
++	u_int	i;
++
++	for (i = 0; i < c->ndeferred_panes; i++) {
++		if (c->deferred_panes[i] == id)
++			return (1);
++	}
++	return (0);
++}
++
+ /* Check if any panes need to be redrawn. */
+ static int
+ server_client_any_pane_redraw(struct client *c)
+@@ -2532,6 +2561,8 @@ server_client_any_pane_redraw(struct client *c)
+ 	TAILQ_FOREACH(wp, &w->panes, entry) {
+ 		if (wp->flags & (PANE_REDRAW|PANE_REDRAWSCROLLBAR))
+ 			return (1);
++		if (server_client_pane_deferred(c, wp->id))
++			return (1);
+ 	}
+ 	return (0);
+ }
+@@ -2588,11 +2619,14 @@ server_client_check_redraw(struct client *c)
+ 			log_debug("redraw timer started");
+ 			evtimer_add(&ev, &tv);
+ 		}
++		/*
++		 * Remember the panes to redraw rather than redraw the whole
++		 * window: a window redraw sends every pane again, Sixel images
++		 * included, which is costly while the output is backed up.
++		 */
+ 		TAILQ_FOREACH(wp, &w->panes, entry) {
+-			if (wp->flags & PANE_REDRAW) {
+-				c->flags |= CLIENT_REDRAWWINDOW;
+-				break;
+-			}
++			if (wp->flags & PANE_REDRAW)
++				server_client_defer_pane(c, wp->id);
+ 			if (wp->flags & PANE_REDRAWSCROLLBAR)
+ 				c->flags |= CLIENT_REDRAWSCROLLBARS;
+ 		}
+@@ -2610,7 +2644,8 @@ server_client_check_redraw(struct client *c)
+ 	 */
+ 	if (~c->flags & CLIENT_REDRAWWINDOW) {
+ 		TAILQ_FOREACH(wp, &w->panes, entry) {
+-			if (wp->flags & PANE_REDRAW) {
++			if ((wp->flags & PANE_REDRAW) ||
++			    server_client_pane_deferred(c, wp->id)) {
+ 				log_debug("%s: redraw pane %%%u", __func__,
+ 				    wp->id);
+ 				redraw_pane(c, wp);
+@@ -2647,6 +2682,9 @@ server_client_check_redraw(struct client *c)
+ 	 */
+ 	c->flags &= ~(CLIENT_ALLREDRAWFLAGS|CLIENT_REDRAWSCROLLBARS|
+ 	    CLIENT_STATUSFORCE);
++	free(c->deferred_panes);
++	c->deferred_panes = NULL;
++	c->ndeferred_panes = 0;
+ 	c->redraw = EVBUFFER_LENGTH(tty->out);
+ 	log_debug("%s: redraw added %zu bytes", c->name, c->redraw);
+ }
+diff --git a/tmux.h b/tmux.h
+index 1b473de..9ba521a 100644
+--- a/tmux.h
++++ b/tmux.h
+@@ -2390,6 +2390,10 @@ struct client {
+ 	u_int			*clipboard_panes;
+ 	u_int			 clipboard_npanes;
+ 
++	/* Panes whose redraw was deferred while this client's output drained. */
++	u_int			*deferred_panes;
++	u_int			 ndeferred_panes;
++
+ 	TAILQ_ENTRY(client)	 entry;
+ };
+ TAILQ_HEAD(clients, client);
+-- 
+2.56.0
+
