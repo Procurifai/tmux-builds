@@ -352,6 +352,11 @@ def check_clear_on_resize() -> None:
               f"image after the clear {clear_then_image(out)}")
     if width != "20":
         raise SystemExit(f"FAIL: the picture's pane is {width} columns after the cell change, not 20")
+    # Every step but a status-only refresh makes tmux draw something: no bytes there means nothing was observed
+    # (no live client, a wrong target), never that the step sent no clear.
+    unseen = [name for name, out in ordinary.items() if not out and name != "refresh-client -S"]
+    if unseen:
+        raise SystemExit(f"FAIL: nothing was received for {', '.join(unseen)}, so the check observed nothing")
     if any(b"\x1b[2J" in out for out in ordinary.values()):
         raise SystemExit("FAIL: an ordinary redraw cleared the screen")
     if not all(clear_then_image(out) for out in (narrower, cell, refresh)):
