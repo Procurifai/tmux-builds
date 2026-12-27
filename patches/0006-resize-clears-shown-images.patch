@@ -1,0 +1,181 @@
+From c72f386699717bfac2b02c21a1a081b95f00e1c6 Mon Sep 17 00:00:00 2001
+From: szalishchuk <szalishchuk@gmail.com>
+Date: Sun, 27 Dec 2026 22:32:49 +0100
+Subject: [PATCH] a size or cell change clears the screen before the redraw
+ that sends the images again
+
+When the outer terminal changes size, iTerm2 keeps the Sixel pictures it
+shows where they were. tmux forgot its shown images (0005) and redrew
+everything, but a redraw draws only cells: an old picture stayed on
+screen beside the one the pane drew again (an older light clock beside
+the current dark one when iTerm2's sidebar closed).
+
+A change of the terminal's size in cells or of its cell in pixels, and
+refresh-client, now mark a tty that was ever sent an image to be cleared.
+The next whole redraw then draws everything (status line and overlay
+included), and starts, inside its synchronized update, with a full
+screen clear (TTYC_CLEAR, ED2 on xterm), which drops every image the
+terminal holds. Every image is then sent again. No other redraw clears,
+so the redraws 0005 keeps images through still do not blink; a client
+never sent an image is never cleared.
+---
+ cmd-refresh-client.c |  7 ++++--
+ screen-redraw.c      | 13 +++++++++++
+ tmux.h               |  5 +++++
+ tty.c                | 53 +++++++++++++++++++++++++++++++++++++++++---
+ 4 files changed, 73 insertions(+), 5 deletions(-)
+
+diff --git a/cmd-refresh-client.c b/cmd-refresh-client.c
+index 998f841..c0a7c22 100644
+--- a/cmd-refresh-client.c
++++ b/cmd-refresh-client.c
+@@ -278,8 +278,11 @@ cmd_refresh_client_exec(struct cmd *self, struct cmdq_item *item)
+ 	} else {
+ 		tc->flags |= CLIENT_STATUSFORCE;
+ #ifdef ENABLE_SIXEL
+-		/* A refresh draws everything again, images included. */
+-		tty_images_forget(&tc->tty);
++		/*
++		 * A refresh draws everything again, images included, on a
++		 * cleared screen: it also drops any image the terminal kept.
++		 */
++		tty_images_clear(&tc->tty);
+ #endif
+ 		server_redraw_client(tc);
+ 	}
+diff --git a/screen-redraw.c b/screen-redraw.c
+index 3158a46..462ebcd 100644
+--- a/screen-redraw.c
++++ b/screen-redraw.c
+@@ -1739,6 +1739,16 @@ redraw_draw(struct client *c, struct window_pane *wp, int flags)
+ 	if (c->flags & CLIENT_SUSPENDED)
+ 		return;
+ 
++#ifdef ENABLE_SIXEL
++	/*
++	 * A whole redraw after the terminal's size or cell changed clears the
++	 * screen first (tty_images_clear), so it draws every cell again, the
++	 * status line and any overlay included.
++	 */
++	if (wp == NULL && (flags & REDRAW_PANE) && tty_images_clear_pending(tty))
++		flags = REDRAW_ALL;
++#endif
++
+ 	if (flags & REDRAW_STATUS) {
+ 		if (c->message_string != NULL)
+ 			redraw = status_message_redraw(c);
+@@ -1815,6 +1825,9 @@ redraw_draw(struct client *c, struct window_pane *wp, int flags)
+ 	tty_update_mode(tty, tty->mode & ~CURSOR_MODES, NULL);
+ 
+ #ifdef ENABLE_SIXEL
++	if (wp == NULL && REDRAW_IS_ALL(flags))
++		tty_images_clear_now(tty);
++
+ 	/* The images the terminal still shows are left where they are. */
+ 	if (wp != NULL && (flags & REDRAW_PANE))
+ 		tty_keep_images(c, wp);
+diff --git a/tmux.h b/tmux.h
+index c09e38d..d3cb15b 100644
+--- a/tmux.h
++++ b/tmux.h
+@@ -1841,6 +1841,8 @@ struct tty {
+ #define TTY_WAITBG 0x4000
+ #define TTY_BRACKETPASTE 0x8000
+ #define TTY_HAVESYNC 0x10000
++#define TTY_IMAGESSENT 0x20000
++#define TTY_IMAGESCLEAR 0x40000
+ #define TTY_ALL_REQUEST_FLAGS \
+ 	(TTY_HAVEDA|TTY_HAVEDA2|TTY_HAVEXDA|TTY_HAVESYNC)
+ 	int		 flags;
+@@ -3051,6 +3053,9 @@ void	tty_draw_images(struct client *, struct window_pane *);
+ void	tty_keep_images(struct client *, struct window_pane *);
+ void	tty_images_cover(struct tty *, u_int, u_int, u_int, u_int);
+ void	tty_images_forget(struct tty *);
++void	tty_images_clear(struct tty *);
++int	tty_images_clear_pending(struct tty *);
++void	tty_images_clear_now(struct tty *);
+ #endif
+ void	tty_cmd_syncstart(struct tty *, const struct tty_ctx *);
+ void	tty_default_colours(struct grid_cell *, struct window_pane *, u_int *);
+diff --git a/tty.c b/tty.c
+index 6fe8bde..57cc153 100644
+--- a/tty.c
++++ b/tty.c
+@@ -169,7 +169,7 @@ tty_set_size(struct tty *tty, u_int sx, u_int sy, u_int xpixel, u_int ypixel)
+ #ifdef ENABLE_SIXEL
+ 	if (sx != tty->sx || sy != tty->sy || xpixel != tty->xpixel ||
+ 	    ypixel != tty->ypixel)
+-		tty_images_forget(tty);
++		tty_images_clear(tty);
+ #endif
+ 	tty->sx = sx;
+ 	tty->sy = sy;
+@@ -1606,6 +1606,52 @@ tty_images_forget(struct tty *tty)
+ 	tty->nshown = 0;
+ }
+ 
++/*
++ * The terminal may still show images tmux has forgotten: iTerm2 keeps an old
++ * picture where it was when its window changes size, and a redraw draws only
++ * cells over it. If this tty was ever sent an image, the next whole redraw
++ * clears the screen first (tty_images_clear_now), which drops every image the
++ * terminal holds, and then draws everything again, images included.
++ */
++void
++tty_images_clear(struct tty *tty)
++{
++	tty_images_forget(tty);
++	if ((tty->flags & TTY_IMAGESSENT) && (~tty->flags & TTY_IMAGESCLEAR)) {
++		log_debug("%s: %s clears before its next redraw", __func__,
++		    tty->client->name);
++		tty->flags |= TTY_IMAGESCLEAR;
++	}
++}
++
++/* Is a clear waiting for the next whole redraw? */
++int
++tty_images_clear_pending(struct tty *tty)
++{
++	return ((tty->flags & TTY_IMAGESCLEAR) != 0);
++}
++
++/*
++ * Clear the screen (ED2) at the start of a whole redraw that draws every cell
++ * again. Output being discarded would drop the clear, so it waits for the
++ * redraw that follows the block.
++ */
++void
++tty_images_clear_now(struct tty *tty)
++{
++	if ((~tty->flags & TTY_IMAGESCLEAR) || (tty->flags & TTY_BLOCK))
++		return;
++	tty->flags &= ~(TTY_IMAGESCLEAR|TTY_IMAGESSENT);
++	log_debug("%s: %s cleared", __func__, tty->client->name);
++
++	tty_reset(tty);
++	tty_region_off(tty);
++	tty_margin_off(tty);
++	tty_putcode(tty, TTYC_CLEAR);
++	tty->cx = tty->cy = UINT_MAX;
++	tty_images_forget(tty);
++}
++
+ static int
+ tty_images_overlap(u_int ax, u_int ay, u_int asx, u_int asy, u_int bx,
+     u_int by, u_int bsx, u_int bsy)
+@@ -2486,9 +2532,10 @@ tty_cmd_sixelimage(struct tty *tty, const struct tty_ctx *ctx)
+ 		tty_add(tty, data, size);
+ 		tty_invalidate(tty);
+ 		free(data);
+-		if (fallback == 0 && (~tty->flags & TTY_BLOCK))
++		if (fallback == 0 && (~tty->flags & TTY_BLOCK)) {
+ 			tty_images_add(tty, im->id, x, y, rx, ry);
+-		else
++			tty->flags |= TTY_IMAGESSENT;
++		} else
+ 			tty_images_cover(tty, x, y, rx, ry);
+ 	}
+ 
+-- 
+2.56.0
+

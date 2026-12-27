@@ -13,6 +13,11 @@ Usage: verify_patches.py <path to tmux>
 4. A redraw leaves an image the terminal still shows where it is: a floating pane opened and closed beside it, and a
    switch to another session that the image's pane is swapped into at the same cells (the frame's sidepanel), send
    it no image again; a floating pane closed after it covered the image, and `refresh-client`, do send it again.
+5. A client whose terminal changes size (TIOCSWINSZ + SIGWINCH) is sent a full screen clear (ED2) and then the image
+   again: the same cells at another pixel size (tmux sends the image it keeps), and fewer columns (the picture's pane
+   narrows, tmux frees its image and the program draws it again). `refresh-client` clears too. An ordinary redraw
+   (select-pane, a status line update, `refresh-client -S`) sends no clear, before a resize or after one, and a
+   client that was never sent an image is not cleared when it resizes.
 
 Each check runs a private server (-L verify-patches-<pid>, -f /dev/null) and kills it after.
 """
@@ -252,8 +257,115 @@ def check_kept() -> None:
         raise SystemExit("FAIL: an image drawn over, or a refresh, did not send the image again")
 
 
+def check_clear_on_resize() -> None:
+    import select
+    import signal
+    import threading
+
+    conf = os.path.join(tempfile.mkdtemp(), "conf")
+    with open(conf, "w") as f:
+        f.write("set -g status-right 'ST[#{@probe}]'\nset -as terminal-features 'xterm*:sixel'\n")
+    script = os.path.join(os.path.dirname(conf), "draw.py")
+    with open(script, "w") as f:
+        f.write(
+            "import signal, sys, time\n"
+            # Like the frame's sidepanel dial: draw the picture, and draw it again when the pane changes size.
+            "def draw(*_):\n"
+            f"    sys.stdout.write('\\x1b[2;3H' + {sixel(10 * 14, 4 * 34, 1)!r}); sys.stdout.flush()\n"
+            "signal.signal(signal.SIGWINCH, draw)\n"
+            "draw()\n"
+            "while True:\n"
+            "    time.sleep(1)\n"
+        )
+    t = lambda *a: subprocess.run([TMUX, "-L", SOCK, "-f", conf, *a], check=True, timeout=15,
+                                  capture_output=True, text=True).stdout.strip()  # noqa: E731
+    t("new-session", "-d", "-s", "z", "-x", "100", "-y", "30", "sleep 120")
+    t("split-window", "-hb", "-l", "20", "-t", "z:", f"{sys.executable} {script}")
+    pid, fd = pty.fork()
+    if pid == 0:
+        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 31, 100, 1400, 31 * 34))
+        os.environ["TERM"] = "xterm-256color"
+        os.execv(TMUX, [TMUX, "-L", SOCK, "-f", conf, "attach", "-t", "z"])
+    received = bytearray()
+    lock = threading.Lock()
+
+    def read() -> None:
+        while True:
+            if select.select([fd], [], [], 0.2)[0]:
+                try:
+                    chunk = os.read(fd, 65536)
+                except OSError:
+                    return
+                with lock:
+                    received.extend(chunk)
+
+    def after(step) -> bytes:
+        with lock:
+            received.clear()
+        step()
+        time.sleep(1)
+        with lock:
+            return bytes(received)
+
+    def resize(cols: int, rows: int, cw: int, ch: int) -> None:
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, cols * cw, rows * ch))
+        os.kill(pid, signal.SIGWINCH)
+
+    def clear_then_image(out: bytes) -> bool:
+        clear = out.find(b"\x1b[2J")
+        return clear != -1 and out.find(b"\x1bP", clear) != -1
+
+    threading.Thread(target=read, daemon=True).start()
+    time.sleep(6.5)  # the first draw, and the whole redraw tmux makes when its terminal queries time out
+    panes = t("list-panes", "-t", "z:", "-F", "#{pane_id}").split()
+    ordinary = {
+        "select-pane": after(lambda: t("select-pane", "-t", panes[-1])),
+        "status line": after(lambda: t("set", "-g", "@probe", "v1")),
+        "refresh-client -S": after(lambda: t("refresh-client", "-S")),
+    }
+    cell = after(lambda: resize(100, 31, 16, 36))
+    width = t("list-panes", "-t", "z:", "-F", "#{pane_width}").split()[0]
+    ordinary["select-pane after the cell change"] = after(lambda: t("select-pane", "-t", panes[0]))
+    narrower = after(lambda: resize(90, 31, 16, 36))
+    ordinary["status line after the resize"] = after(lambda: t("set", "-g", "@probe", "v2"))
+    refresh = after(lambda: t("refresh-client", "-t", t("list-clients", "-F", "#{client_name}")))
+    # A client never sent an image: a resize is not a reason to clear it.
+    t("new-session", "-d", "-s", "plain", "-x", "100", "-y", "30", "sleep 120")
+    t("switch-client", "-t", "=plain")
+    t("kill-session", "-t", "=z")
+    time.sleep(1)
+    os.kill(pid, 9)
+    pid, fd = pty.fork()
+    if pid == 0:
+        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 31, 100, 1400, 31 * 34))
+        os.environ["TERM"] = "xterm-256color"
+        os.execv(TMUX, [TMUX, "-L", SOCK, "-f", conf, "attach", "-t", "plain"])
+    threading.Thread(target=read, daemon=True).start()
+    time.sleep(6.5)
+    ordinary["resize with no image ever sent"] = after(lambda: resize(90, 31, 16, 36))
+    os.kill(pid, 9)
+    tmux("kill-server", check=False)
+    for name, out in ordinary.items():
+        print(f"{name}: {len(out)} bytes, clears {out.count(b'\x1b[2J')}, images {out.count(b'\x1bP')}")
+    for name, out in (("14x34 to 16x36 cell", cell), ("100 to 90 columns", narrower), ("refresh-client", refresh)):
+        print(f"{name}: {len(out)} bytes, clears {out.count(b'\x1b[2J')}, images {out.count(b'\x1bP')}, "
+              f"image after the clear {clear_then_image(out)}")
+    if width != "20":
+        raise SystemExit(f"FAIL: the picture's pane is {width} columns after the cell change, not 20")
+    # Every step but a status-only refresh makes tmux draw something: no bytes there means nothing was observed
+    # (no live client, a wrong target), never that the step sent no clear.
+    unseen = [name for name, out in ordinary.items() if not out and name != "refresh-client -S"]
+    if unseen:
+        raise SystemExit(f"FAIL: nothing was received for {', '.join(unseen)}, so the check observed nothing")
+    if any(b"\x1b[2J" in out for out in ordinary.values()):
+        raise SystemExit("FAIL: an ordinary redraw cleared the screen")
+    if not all(clear_then_image(out) for out in (narrower, cell, refresh)):
+        raise SystemExit("FAIL: a size or cell change, or refresh-client, did not clear and then send the image")
+
+
 check_pixels()
 check_covered()
 check_no_resend()
 check_kept()
+check_clear_on_resize()
 print("patches verified")
